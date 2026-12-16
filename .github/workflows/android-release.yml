@@ -56,8 +56,8 @@ jobs:
           cache-disabled: false
           cache-cleanup: on-success
 
-      - name: 解码并校验证书
-        #if: ${{ env.BUILD_TYPE == 'release' }}
+      - name: 准备可选的 Release 签名
+        if: ${{ env.BUILD_TYPE == 'release' }}
         env:
           SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
           KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
@@ -65,31 +65,41 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          : "${SIGNING_KEY:?缺少 GitHub Secret：SIGNING_KEY}"
-          : "${KEY_STORE_PASSWORD:?缺少 GitHub Secret：KEY_STORE_PASSWORD}"
-          : "${KEY_ALIAS:?缺少 GitHub Secret：ALIAS}"
-          : "${KEY_PASSWORD:?缺少 GitHub Secret：KEY_PASSWORD}"
 
-          printf '%s' "$SIGNING_KEY" | base64 --decode > "$GITHUB_WORKSPACE/release.jks"
-          test -s "$GITHUB_WORKSPACE/release.jks"
-          keytool -list -keystore "$GITHUB_WORKSPACE/release.jks" \
+          # 四项 Secrets 全空时，按未签名 Release 构建处理。
+          if [[ -z "$SIGNING_KEY" && -z "$KEY_STORE_PASSWORD" && -z "$KEY_ALIAS" && -z "$KEY_PASSWORD" ]]; then
+            echo "未配置签名 Secrets，将构建未签名 Release APK。"
+            exit 0
+          fi
+
+          # 只配置了部分 Secrets 属于配置错误，不能静默跳过。
+          : "${SIGNING_KEY:?签名配置不完整：缺少 SIGNING_KEY}"
+          : "${KEY_STORE_PASSWORD:?签名配置不完整：缺少 KEY_STORE_PASSWORD}"
+          : "${KEY_ALIAS:?签名配置不完整：缺少 ALIAS}"
+          : "${KEY_PASSWORD:?签名配置不完整：缺少 KEY_PASSWORD}"
+
+          KEYSTORE_FILE="$GITHUB_WORKSPACE/release.jks"
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$KEYSTORE_FILE"
+          test -s "$KEYSTORE_FILE"
+          keytool -list -keystore "$KEYSTORE_FILE" \
             -storepass "$KEY_STORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1
+
+          # 供后续 Gradle 进程读取。密钥值不会输出到 Actions 日志。
+          {
+            echo "RELEASE_STORE_FILE=$KEYSTORE_FILE"
+            echo "RELEASE_STORE_PASSWORD=$KEY_STORE_PASSWORD"
+            echo "RELEASE_KEY_ALIAS=$KEY_ALIAS"
+            echo "RELEASE_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          echo "Release 签名配置验证通过。"
 
       - name: 构建 APK
         run: |
           set -euo pipefail
-          if [[ "$BUILD_TYPE" == "release" ]]; then
-            test -s "$RELEASE_STORE_FILE"
-            [[ -n "$RELEASE_STORE_PASSWORD" ]]
-          fi
           ./gradlew "$GRADLE_TASK" \
             -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
             --build-cache --continue --stacktrace
-        env:
-          RELEASE_STORE_FILE: ${{ github.workspace }}/release.jks
-          RELEASE_STORE_PASSWORD: ${{ env.BUILD_TYPE == 'release' && secrets.KEY_STORE_PASSWORD || '' }}
-          RELEASE_KEY_ALIAS: ${{ env.BUILD_TYPE == 'release' && secrets.ALIAS || '' }}
-          RELEASE_KEY_PASSWORD: ${{ env.BUILD_TYPE == 'release' && secrets.KEY_PASSWORD || '' }}
 
       - name: 收集 APK 到统一目录
         if: ${{ success() }}
