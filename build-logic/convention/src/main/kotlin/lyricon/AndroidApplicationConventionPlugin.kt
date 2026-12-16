@@ -6,6 +6,7 @@ import org.gradle.api.Plugin
 import org.gradle.api.Project
 import org.gradle.kotlin.dsl.configure
 import org.gradle.kotlin.dsl.dependencies
+import java.io.File
 
 /**
  * 所有可安装的 provider APK 模块共用的构建约定（构建配置 + 基础依赖）。
@@ -21,6 +22,19 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
         val targetSdkVersion = extraInt("targetSdkVersion", 37)
         val projectRef = this
 
+        // Release 签名是可选的：环境变量或本地 release.jks 均可提供签名文件。
+        val releaseStoreFile = System.getenv("RELEASE_STORE_FILE")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { File(it) }
+            ?: rootProject.file("release.jks")
+        val releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")
+        val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")
+        val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+        val hasReleaseSigning = releaseStoreFile.isFile &&
+            !releaseStorePassword.isNullOrBlank() &&
+            !releaseKeyAlias.isNullOrBlank() &&
+            !releaseKeyPassword.isNullOrBlank()
+
         extensions.configure<ApplicationExtension> {
             compileSdk {
                 version = release(compileSdkVersion)
@@ -32,19 +46,25 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
                 testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
             }
 
-            signingConfigs {
-                create("release") {
-                    storeFile = System.getenv("RELEASE_STORE_FILE")?.let { java.io.File(it) }
-                        ?: rootProject.file("release.jks")
-                    storePassword = System.getenv("RELEASE_STORE_PASSWORD")
-                    keyAlias = System.getenv("RELEASE_KEY_ALIAS")
-                    keyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+            if (hasReleaseSigning) {
+                signingConfigs {
+                    create("release") {
+                        storeFile = releaseStoreFile
+                        storePassword = releaseStorePassword
+                        keyAlias = releaseKeyAlias
+                        keyPassword = releaseKeyPassword
+                    }
                 }
             }
 
             buildTypes {
                 getByName("release") {
-                    signingConfig = signingConfigs.getByName("release")
+                    // 没有完整签名配置时置空，AGP 将输出未签名 Release APK。
+                    signingConfig = if (hasReleaseSigning) {
+                        signingConfigs.getByName("release")
+                    } else {
+                        null
+                    }
                     isMinifyEnabled = true
                     isShrinkResources = true
                     proguardFiles(
@@ -62,6 +82,12 @@ class AndroidApplicationConventionPlugin : Plugin<Project> {
             buildFeatures {
                 buildConfig = true
             }
+        }
+
+        if (hasReleaseSigning) {
+            logger.lifecycle("Release signing enabled for $path")
+        } else {
+            logger.lifecycle("Release signing is not configured for $path; building an unsigned APK")
         }
 
         dependencies {
