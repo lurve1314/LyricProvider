@@ -16,14 +16,14 @@ on:
         type: boolean
         default: false
 
+permissions:
+  contents: write
+
 jobs:
   build-and-release:
-    name: 构建并归档 APK
+    name: ARM64 APK 构建与发布
     runs-on: ubuntu-latest
-
-    timeout-minutes: 45
-    permissions:
-      contents: write
+    timeout-minutes: 60
 
     concurrency:
       group: lyricprovider-${{ github.ref }}-${{ inputs.build-type || 'release' }}
@@ -32,30 +32,54 @@ jobs:
     env:
       BUILD_TYPE: ${{ inputs.build-type || 'release' }}
       GRADLE_TASK: ${{ (inputs.build-type || 'release') == 'release' && 'assembleRelease' || 'assembleDebug' }}
+      ANDROID_ABI: arm64-v8a
 
     steps:
+      # 1. 检出源码
       - name: 检出代码
         uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 1
 
-      - name: 配置 JDK 21
+      # 2. 最新正式版 JDK
+      - name: 配置 JDK 27
         uses: actions/setup-java@v6.3.0
         with:
-          distribution: 'temurin'
-          java-version: '21'
+          distribution: temurin
+          java-version: '27'
 
-      - name: 赋予 gradlew 执行权限
-        run: chmod +x ./gradlew
-
-      - name: 配置 Gradle 缓存
-        uses: gradle/actions/setup-gradle@v6.4.1
+      # 3. Gradle Wrapper 与缓存
+      - name: 配置 Gradle
+        uses: gradle/actions/setup-gradle@v6.5.0
         with:
           gradle-version: wrapper
           cache-read-only: ${{ github.ref != 'refs/heads/master' }}
           cache-disabled: false
           cache-cleanup: on-success
 
+      - name: 检查构建环境
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          java -version
+          ./gradlew --version
+
+      # 4. 通过 Gradle Init Script 将所有 Android Application 模块限制为 ARM64
+      - name: 配置 ARM64 ABI
+        run: |
+          set -euo pipefail
+          cat > "$GITHUB_WORKSPACE/arm64.init.gradle" <<'GRADLE'
+          allprojects {
+              plugins.withId("com.android.application") {
+                  def androidExt = extensions.getByName("android")
+                  androidExt.defaultConfig.ndk.abiFilters.clear()
+                  androidExt.defaultConfig.ndk.abiFilters.add("arm64-v8a")
+                  logger.lifecycle("ARM64 ABI enabled for ${project.path}")
+              }
+          }
+          GRADLE
+
+      # 5. 可选 Release 签名
       - name: 准备可选的 Release 签名
         if: ${{ env.BUILD_TYPE == 'release' }}
         env:
@@ -66,13 +90,11 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 四项 Secrets 全空时，按未签名 Release 构建处理。
           if [[ -z "$SIGNING_KEY" && -z "$KEY_STORE_PASSWORD" && -z "$KEY_ALIAS" && -z "$KEY_PASSWORD" ]]; then
             echo "未配置签名 Secrets，将构建未签名 Release APK。"
             exit 0
           fi
 
-          # 只配置了部分 Secrets 属于配置错误，不能静默跳过。
           : "${SIGNING_KEY:?签名配置不完整：缺少 SIGNING_KEY}"
           : "${KEY_STORE_PASSWORD:?签名配置不完整：缺少 KEY_STORE_PASSWORD}"
           : "${KEY_ALIAS:?签名配置不完整：缺少 ALIAS}"
@@ -81,10 +103,11 @@ jobs:
           KEYSTORE_FILE="$GITHUB_WORKSPACE/release.jks"
           printf '%s' "$SIGNING_KEY" | base64 --decode > "$KEYSTORE_FILE"
           test -s "$KEYSTORE_FILE"
-          keytool -list -keystore "$KEYSTORE_FILE" \
-            -storepass "$KEY_STORE_PASSWORD" -alias "$KEY_ALIAS" >/dev/null 2>&1
 
-          # 供后续 Gradle 进程读取。密钥值不会输出到 Actions 日志。
+          keytool -list -keystore "$KEYSTORE_FILE" \
+            -storepass "$KEY_STORE_PASSWORD" \
+            -alias "$KEY_ALIAS" >/dev/null 2>&1
+
           {
             echo "RELEASE_STORE_FILE=$KEYSTORE_FILE"
             echo "RELEASE_STORE_PASSWORD=$KEY_STORE_PASSWORD"
@@ -94,14 +117,20 @@ jobs:
 
           echo "Release 签名配置验证通过。"
 
-      - name: 构建 APK
+      # 6. 构建
+      - name: 构建 ARM64 APK
         run: |
           set -euo pipefail
-          ./gradlew "$GRADLE_TASK" \
+          ./gradlew \
+            -I "$GITHUB_WORKSPACE/arm64.init.gradle" \
+            "$GRADLE_TASK" \
             -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
-            --build-cache --continue --stacktrace
+            --build-cache \
+            --continue \
+            --stacktrace
 
-      - name: 收集 APK 到统一目录
+      # 7. 收集并检查 APK
+      - name: 收集并验证 ARM64 APK
         if: ${{ success() }}
         run: |
           set -euo pipefail
@@ -118,9 +147,23 @@ jobs:
           fi
 
           for apk in "${APK_FILES[@]}"; do
+            echo "检查 APK：$apk"
+            ABIS=$(unzip -Z1 "$apk" | awk -F/ '$1 == "lib" && NF >= 3 {print $2}' | sort -u)
+
+            if [[ -n "$ABIS" ]]; then
+              echo "$ABIS"
+              while IFS= read -r abi; do
+                [[ -z "$abi" ]] && continue
+                if [[ "$abi" != "$ANDROID_ABI" ]]; then
+                  echo "::error::发现非 ARM64 native 库：$abi"
+                  exit 1
+                fi
+              done <<< "$ABIS"
+            fi
+
             destination="collected-apks/$(basename "$apk")"
             if [[ -e "$destination" ]]; then
-              echo "::error::APK 目标文件名重复：$destination"
+              echo "::error::APK 文件名重复：$destination"
               exit 1
             fi
             cp -- "$apk" "$destination"
@@ -130,21 +173,20 @@ jobs:
             cd collected-apks
             sha256sum *.apk > SHA256SUMS
           )
-
-          echo "收集到的文件："
           ls -lh collected-apks/
 
+      # 8. 上传制品
       - name: 上传 APK 制品
         if: ${{ success() }}
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: ${{ env.BUILD_TYPE }}-apks
+          name: ${{ env.BUILD_TYPE }}-arm64-apks
           path: collected-apks/
           if-no-files-found: error
-          archive: true
           compression-level: 6
           retention-days: 90
 
+      # 9. 夜版标记
       - name: 生成夜版标记
         if: ${{ inputs.nightly }}
         id: stamp
@@ -153,23 +195,35 @@ jobs:
           echo "tag=$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
           echo "label=$(date -u +'%Y-%m-%d %H:%M')" >> "$GITHUB_OUTPUT"
 
+      # 10. 发布夜版
       - name: 发布夜版
         if: ${{ inputs.nightly }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3.0.6
         with:
           tag_name: nightly-${{ steps.stamp.outputs.tag }}
           name: Nightly ${{ steps.stamp.outputs.label }}
           body: |
-            commit: ${{ github.sha }}
-            type: ${{ env.BUILD_TYPE }}
+            ## Nightly Build
+
+            - Commit: `${{ github.sha }}`
+            - Build type: `${{ env.BUILD_TYPE }}`
+            - Architecture: `arm64-v8a`
+            - JDK: `27`
+            - Gradle: `9.9.4`
+            - AGP: `9.6.0`
+            - Kotlin: `2.5.0`
+            - KSP: `2.3.16`
           prerelease: true
-          files: collected-apks/*.apk
+          files: |
+            collected-apks/*.apk
+            collected-apks/SHA256SUMS
           fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      # 11. 清理
       - name: 清理
         if: always()
         run: |
-          rm -f release.jks || true
+          rm -f release.jks arm64.init.gradle || true
           rm -rf collected-apks || true
